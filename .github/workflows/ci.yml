@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ["8.1", "8.2", "8.3"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+      - name: Validate composer.json syntax
+        run: php -r 'json_decode(file_get_contents("composer.json"), true, 512, JSON_THROW_ON_ERROR);'
+      - name: Lint PHP files
+        run: |
+          php -l index.php
+          php -l src/PaymosGateway.php
+          php -l snippets/paymos-button.php
+          php -l tests/PaymosGatewayTest.php
+      - name: Run conformance and unit tests
+        run: php tests/PaymosGatewayTest.php

@@ -1,0 +1,49 @@
+{
+  "name": "paymos/kirby-paymos",
+  "description": "Official Paymos custodial crypto payment gateway plugin for Kirby CMS — accept 4 stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT across 13 mainnet networks.",
+  "type": "kirby-plugin",
+  "version": "1.0.0",
+  "license": "MIT",
+  "homepage": "https://paymos.io",
+  "keywords": [
+    "kirby",
+    "kirby-cms",
+    "kirby-plugin",
+    "kirby4",
+    "kirby5",
+    "paymos",
+    "payments",
+    "crypto",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "xaut"
+  ],
+  "authors": [
+    {
+      "name": "Paymos Labs",
+      "email": "support@paymos.io",
+      "homepage": "https://paymos.io"
+    }
+  ],
+  "require": {
+    "php": ">=8.1",
+    "getkirby/composer-installer": "^1.2"
+  },
+  "autoload": {
+    "psr-4": {
+      "Paymos\\Kirby\\": "src/"
+    }
+  },
+  "extra": {
+    "installer-name": "paymos"
+  },
+  "support": {
+    "issues": "https://github.com/Paymos-labs/kirby-paymos/issues",
+    "source": "https://github.com/Paymos-labs/kirby-paymos",
+    "docs": "https://paymos.io/docs/overview"
+  },
+  "config": {
+    "optimize-autoloader": true
+  }
+}
