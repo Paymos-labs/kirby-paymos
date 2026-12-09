@@ -17,7 +17,7 @@ use RuntimeException;
  */
 final class PaymosGateway
 {
-    public const VERSION = '1.0.0';
+    public const VERSION = '1.0.1';
 
     public const DEFAULT_BASE_URL = 'https://api.paymos.io';
 
@@ -116,6 +116,8 @@ final class PaymosGateway
         ?callable $transport = null,
         ?callable $clock = null
     ) {
+        self::assertNoHeaderInjection($apiKey, 'apiKey');
+        self::assertNoHeaderInjection($apiSecret, 'apiSecret');
         $this->apiKey = trim($apiKey);
         $this->apiSecret = trim($apiSecret);
         $this->projectId = trim($projectId);
@@ -211,12 +213,18 @@ final class PaymosGateway
     }
 
     /**
-     * Validate that a URL uses an explicit http or https scheme with a non-empty host.
+     * Validate that a URL uses an explicit https scheme with a non-empty host and no userinfo.
      */
     public static function isValidHttpUrl(string $url): bool
     {
+        if (preg_match('/[\r\n\x00]/', $url) === 1) {
+            return false;
+        }
         $trimmed = trim($url);
         if ($trimmed === '' || preg_match('/[\x00-\x1F\x7F]/', $trimmed) === 1) {
+            return false;
+        }
+        if (!str_starts_with(strtolower($trimmed), 'https://')) {
             return false;
         }
         $parsed = parse_url($trimmed);
@@ -225,7 +233,10 @@ final class PaymosGateway
         }
         $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
 
-        return ($scheme === 'https' || $scheme === 'http') && !empty($parsed['host']);
+        return $scheme === 'https'
+            && !empty($parsed['host'])
+            && !isset($parsed['user'])
+            && !isset($parsed['pass']);
     }
 
     /**
@@ -609,17 +620,89 @@ final class PaymosGateway
         return time();
     }
 
+    private static function assertNoHeaderInjection(string $value, string $name): void
+    {
+        if (preg_match('/[\r\n\x00]/', $value) === 1) {
+            throw new InvalidArgumentException("Paymos {$name} must not contain CR, LF, or NUL characters.");
+        }
+    }
+
     private static function normalizeBaseUrl(string $baseUrl): string
     {
-        $trimmed = rtrim(trim($baseUrl), '/');
+        self::assertNoHeaderInjection($baseUrl, 'baseUrl');
+        $trimmed = trim($baseUrl);
         if ($trimmed === '') {
             return self::DEFAULT_BASE_URL;
         }
-        if (!self::isValidHttpUrl($trimmed)) {
-            throw new InvalidArgumentException("Invalid Paymos baseUrl: {$baseUrl}");
+        if (preg_match('/[\x00-\x20\x7F]/', $trimmed) === 1) {
+            throw new InvalidArgumentException('Paymos baseUrl must not contain whitespace or control characters.');
+        }
+        if (
+            str_contains($trimmed, '?')
+            || str_contains($trimmed, '#')
+            || str_contains($trimmed, '@')
+            || str_contains($trimmed, '\\')
+        ) {
+            throw new InvalidArgumentException('Paymos baseUrl must not contain userinfo, query, fragment, or backslashes.');
+        }
+        if (!str_starts_with(strtolower($trimmed), 'https://')) {
+            throw new InvalidArgumentException('Paymos baseUrl must use the https:// scheme.');
         }
 
-        return $trimmed;
+        $normalized = rtrim($trimmed, '/');
+        $parsed = parse_url($normalized);
+        if (!is_array($parsed)) {
+            throw new InvalidArgumentException('Paymos baseUrl is malformed.');
+        }
+        if (strtolower((string) ($parsed['scheme'] ?? '')) !== 'https') {
+            throw new InvalidArgumentException('Paymos baseUrl must use the https:// scheme.');
+        }
+        if (
+            isset($parsed['user'])
+            || isset($parsed['pass'])
+            || isset($parsed['query'])
+            || isset($parsed['fragment'])
+        ) {
+            throw new InvalidArgumentException('Paymos baseUrl must not contain userinfo, query, or fragment.');
+        }
+        $host = (string) ($parsed['host'] ?? '');
+        if ($host === '') {
+            throw new InvalidArgumentException('Paymos baseUrl must include a non-empty host.');
+        }
+
+        $ipCandidate = $host;
+        if (str_starts_with($host, '[') || str_ends_with($host, ']')) {
+            if (!str_starts_with($host, '[') || !str_ends_with($host, ']')) {
+                throw new InvalidArgumentException('Paymos baseUrl contains an invalid IPv6 host literal.');
+            }
+            $ipCandidate = substr($host, 1, -1);
+            if (filter_var($ipCandidate, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+                throw new InvalidArgumentException('Paymos baseUrl contains an invalid IPv6 host literal.');
+            }
+        }
+
+        $lowerHost = strtolower(rtrim($ipCandidate, '.'));
+        if ($lowerHost === '' || $lowerHost === 'localhost' || str_ends_with($lowerHost, '.localhost')) {
+            throw new InvalidArgumentException('Paymos baseUrl must not target localhost.');
+        }
+
+        if (filter_var($ipCandidate, FILTER_VALIDATE_IP) !== false) {
+            if (filter_var($ipCandidate, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                throw new InvalidArgumentException('Paymos baseUrl must not target private, loopback, link-local, or reserved IP addresses.');
+            }
+            $packed = @inet_pton($ipCandidate);
+            $v4MappedPrefix = str_repeat("\x00", 10) . "\xff\xff";
+            if ($packed !== false && strlen($packed) === 16 && str_starts_with($packed, $v4MappedPrefix)) {
+                $mappedV4 = inet_ntop(substr($packed, 12, 4));
+                if ($mappedV4 === false || filter_var($mappedV4, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                    throw new InvalidArgumentException('Paymos baseUrl must not target private, loopback, link-local, or reserved IP addresses.');
+                }
+            }
+        } elseif (preg_match('/^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}$/', $lowerHost) === 1) {
+            throw new InvalidArgumentException('Paymos baseUrl must not use non-canonical numeric IP literals.');
+        }
+
+        return $normalized;
     }
 
     private static function normalizeCurrency(string $currency): string
@@ -714,6 +797,8 @@ final class PaymosGateway
     {
         $headerLines = [];
         foreach ($headers as $key => $value) {
+            self::assertNoHeaderInjection($key, 'header name');
+            self::assertNoHeaderInjection($value, "header '{$key}'");
             $headerLines[] = "{$key}: {$value}";
         }
 
@@ -722,6 +807,7 @@ final class PaymosGateway
             'header' => implode("\r\n", $headerLines),
             'ignore_errors' => true,
             'follow_location' => 0,
+            'max_redirects' => 0,
             'timeout' => $this->timeoutSeconds,
         ];
         if ($body !== '') {

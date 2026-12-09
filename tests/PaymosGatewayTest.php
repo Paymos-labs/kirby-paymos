@@ -31,6 +31,101 @@ function assertThrows(callable $fn, string $expectedClass, string $name): void
     }
 }
 
+/**
+ * @param array<string, mixed> $resp
+ * @param list<string> $forbiddenSubstrings
+ */
+function assertProblemArray(
+    mixed $resp,
+    int $status,
+    string $title,
+    string $code,
+    string $detail,
+    string $name,
+    array $forbiddenSubstrings = []
+): void {
+    if (!is_array($resp)) {
+        assertTrue(false, "{$name} (expected array response)");
+        return;
+    }
+    $headers = is_array($resp['headers'] ?? null) ? $resp['headers'] : [];
+    $body = is_array($resp['body'] ?? null) ? $resp['body'] : [];
+    $expectedType = 'https://paymos.io/docs/errors/codes#' . $code;
+    $serialized = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    $noLeaks = is_string($serialized);
+    if ($noLeaks) {
+        foreach ($forbiddenSubstrings as $secret) {
+            if (stripos($serialized, $secret) !== false) {
+                $noLeaks = false;
+                break;
+            }
+        }
+    }
+
+    $ok = ($resp['status'] ?? null) === $status
+        && ($headers['Content-Type'] ?? null) === 'application/problem+json; charset=utf-8'
+        && ($headers['X-Content-Type-Options'] ?? null) === 'nosniff'
+        && ($headers['Cache-Control'] ?? null) === 'no-store'
+        && !array_key_exists('error', $body)
+        && array_keys($body) === ['type', 'title', 'status', 'detail', 'code']
+        && ($body['type'] ?? null) === $expectedType
+        && ($body['title'] ?? null) === $title
+        && ($body['status'] ?? null) === $status
+        && ($body['detail'] ?? null) === $detail
+        && ($body['code'] ?? null) === $code
+        && $noLeaks;
+
+    assertTrue($ok, $name);
+}
+
+/**
+ * @param list<string> $forbiddenSubstrings
+ */
+function assertProblemKirbyResponse(
+    mixed $resp,
+    int $status,
+    string $title,
+    string $code,
+    string $detail,
+    string $name,
+    array $forbiddenSubstrings = []
+): void {
+    if (!$resp instanceof \Kirby\Http\Response) {
+        assertTrue(false, "{$name} (expected Kirby\\Http\\Response)");
+        return;
+    }
+    $raw = $resp->body();
+    $decoded = json_decode($raw, true);
+    $body = is_array($decoded) ? $decoded : [];
+    $headers = $resp->headers();
+    $expectedType = 'https://paymos.io/docs/errors/codes#' . $code;
+    $noLeaks = true;
+    foreach ($forbiddenSubstrings as $secret) {
+        if (stripos($raw, $secret) !== false) {
+            $noLeaks = false;
+            break;
+        }
+    }
+
+    $ok = $resp->code() === $status
+        && $resp->type() === 'application/problem+json'
+        && strtolower($resp->charset()) === 'utf-8'
+        && ($headers['Content-Type'] ?? null) === 'application/problem+json; charset=utf-8'
+        && ($headers['X-Content-Type-Options'] ?? null) === 'nosniff'
+        && ($headers['Cache-Control'] ?? null) === 'no-store'
+        && str_contains($raw, '"type":"' . $expectedType . '"')
+        && !array_key_exists('error', $body)
+        && array_keys($body) === ['type', 'title', 'status', 'detail', 'code']
+        && ($body['type'] ?? null) === $expectedType
+        && ($body['title'] ?? null) === $title
+        && ($body['status'] ?? null) === $status
+        && ($body['detail'] ?? null) === $detail
+        && ($body['code'] ?? null) === $code
+        && $noLeaks;
+
+    assertTrue($ok, $name);
+}
+
 echo "Running paymos/kirby-paymos tests...\n";
 
 // 1. Amount formatting and validation
@@ -105,11 +200,18 @@ assertTrue(
 );
 
 // 5. Safe substring fallback and URL validation
+assertTrue(PaymosGateway::VERSION === '1.0.1', 'PaymosGateway VERSION is 1.0.1');
 assertTrue(PaymosGateway::safeSubstr('hello world', 5) === 'hello', 'safeSubstr truncates ASCII');
 assertTrue(PaymosGateway::safeSubstr('Привет мир', 6) === 'Привет', 'safeSubstr truncates multibyte UTF-8');
 assertTrue(PaymosGateway::isValidHttpUrl('https://pay.paymos.io/i/inv_123'), 'accepts valid https URL');
+assertTrue(!PaymosGateway::isValidHttpUrl('http://pay.paymos.io/i/inv_123'), 'rejects insecure http URL');
+assertTrue(!PaymosGateway::isValidHttpUrl('https://user:pass@pay.paymos.io/i/inv_123'), 'rejects URL with userinfo');
 assertTrue(!PaymosGateway::isValidHttpUrl('javascript:alert(1)'), 'rejects javascript URL');
 assertTrue(!PaymosGateway::isValidHttpUrl('//evil.example/path'), 'rejects scheme-relative URL');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'http://api.paymos.io'), InvalidArgumentException::class, 'rejects non-HTTPS baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://localhost'), InvalidArgumentException::class, 'rejects localhost baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://127.0.0.1'), InvalidArgumentException::class, 'rejects loopback IP baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://169.254.169.254'), InvalidArgumentException::class, 'rejects link-local metadata IP baseUrl');
 
 // 6. API calls with injectable transport & deterministic clock
 $captured = [];
@@ -179,7 +281,7 @@ assertTrue($captured['method'] === 'POST', 'createInvoice sends POST');
 assertTrue($captured['url'] === 'https://api.paymos.io/v1/invoices', 'createInvoice targets canonical /v1/invoices');
 assertTrue(str_starts_with($captured['headers']['Authorization'] ?? '', 'HMAC-SHA256 pk_test_kirby:'), 'createInvoice sends HMAC-SHA256 Authorization');
 assertTrue(($captured['headers']['X-Request-Timestamp'] ?? '') === '1700000000', 'createInvoice sends X-Request-Timestamp');
-assertTrue(($captured['headers']['User-Agent'] ?? '') === 'paymos-kirby/1.0.0', 'createInvoice sends paymos-kirby User-Agent');
+assertTrue(($captured['headers']['User-Agent'] ?? '') === 'paymos-kirby/1.0.1', 'createInvoice sends paymos-kirby/1.0.1 User-Agent');
 assertTrue(($captured['json']['network'] ?? '') === 'POLYGON', 'createInvoice normalizes network to POLYGON');
 assertTrue(strlen((string) ($captured['json']['client_id'] ?? '')) === 200, 'createInvoice truncates client_id to 200 chars');
 assertTrue(!isset($captured['json']['products'][0]['image_url']), 'createInvoice omits retired product image_url');
@@ -427,14 +529,17 @@ if (!class_exists('Kirby', false)) {
         /** @var array<string, mixed> */
         private array $options;
         private KirbyMockRequest $request;
+        /** @var callable|null */
+        private $onTrigger;
         /** @var list<array{name:string, args:array<string, mixed>}> */
         public array $triggeredHooks = [];
 
         /** @param array<string, mixed> $options */
-        public function __construct(array $options, KirbyMockRequest $request)
+        public function __construct(array $options, KirbyMockRequest $request, ?callable $onTrigger = null)
         {
             $this->options = $options;
             $this->request = $request;
+            $this->onTrigger = $onTrigger;
             self::$activeInstance = $this;
         }
 
@@ -467,6 +572,9 @@ if (!class_exists('Kirby', false)) {
         public function trigger(string $name, array $args = []): void
         {
             $this->triggeredHooks[] = ['name' => $name, 'args' => $args];
+            if ($this->onTrigger !== null) {
+                ($this->onTrigger)($name, $args);
+            }
         }
     }
 }
@@ -499,7 +607,14 @@ $kirbyOk = new Kirby(
     new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => $freshSig])
 );
 $okResp = $route['action']->call($mockRoute);
-assertTrue(($okResp['status'] ?? 0) === 200, 'webhook route returns HTTP 200 for valid signature via Closure::call()');
+assertTrue(
+    ($okResp['status'] ?? 0) === 200
+    && ($okResp['headers']['Content-Type'] ?? '') === 'application/json; charset=utf-8'
+    && ($okResp['headers']['X-Content-Type-Options'] ?? '') === 'nosniff'
+    && ($okResp['headers']['Cache-Control'] ?? '') === 'no-store'
+    && ($okResp['body']['received'] ?? false) === true,
+    'webhook route returns HTTP 200 JSON with security headers for valid signature via Closure::call()'
+);
 assertTrue(
     count($kirbyOk->triggeredHooks) === 1
     && $kirbyOk->triggeredHooks[0]['name'] === 'paymos.webhook:received'
@@ -508,13 +623,21 @@ assertTrue(
     'webhook route triggers paymos.webhook:received hook with payload key (avoiding Kirby Event collision)'
 );
 
-// Test webhook route with invalid signature
+// Test webhook route with invalid signature (RFC 9457 ProblemDetails, fallback array)
 $kirbyBad = new Kirby(
     ['paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route'],
     new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => 't=' . $nowTs . ',v1=' . str_repeat('0', 64)])
 );
 $badResp = $route['action']->call($mockRoute);
-assertTrue(($badResp['status'] ?? 0) === 401, 'webhook route returns HTTP 401 for invalid signature');
+assertProblemArray(
+    $badResp,
+    401,
+    'Unauthorized',
+    'invalid_signature',
+    'Invalid Paymos webhook signature.',
+    'webhook route returns RFC 9457 401 ProblemDetails for invalid signature (fallback array)',
+    ['whsec_kirby_route']
+);
 assertTrue($kirbyBad->triggeredHooks === [], 'webhook route does not trigger hook on invalid signature');
 
 // Test webhook route handles Request\Body::contents() returning an array without PHP warnings
@@ -530,17 +653,234 @@ $kirbyArrayBody = new Kirby(
 $arrayBodyResp = $route['action']->call($mockRoute);
 restore_error_handler();
 assertTrue($arrayWarnings === [], 'webhook route handles array contents() without PHP warnings');
-assertTrue(($arrayBodyResp['status'] ?? 0) === 401, 'webhook route falls back cleanly and rejects mismatched array body');
+assertProblemArray(
+    $arrayBodyResp,
+    401,
+    'Unauthorized',
+    'invalid_signature',
+    'Invalid Paymos webhook signature.',
+    'webhook route returns RFC 9457 401 ProblemDetails when array contents fallback fails verification'
+);
 assertTrue($kirbyArrayBody->triggeredHooks === [], 'webhook route does not trigger hook when array contents fallback fails verification');
 
-// Test webhook route fails closed when webhookSecret is not configured
+// Test webhook route fails closed with uniform 401 when webhookSecret is not configured (no config/secret-presence oracle)
 $kirbyUnconfigured = new Kirby(
     [],
     new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => $freshSig])
 );
 $unconfiguredResp = $route['action']->call($mockRoute);
-assertTrue(($unconfiguredResp['status'] ?? 0) === 500, 'webhook route fails closed with HTTP 500 when secret is unconfigured');
+assertProblemArray(
+    $unconfiguredResp,
+    401,
+    'Unauthorized',
+    'invalid_signature',
+    'Invalid Paymos webhook signature.',
+    'webhook route fails closed with uniform RFC 9457 401 ProblemDetails when secret is unconfigured',
+    ['webhookSecret', 'whsec_', 'configured']
+);
+assertTrue(
+    $unconfiguredResp === $badResp,
+    'unconfigured webhook secret response is identical to invalid signature response (no secret-presence oracle)'
+);
 assertTrue($kirbyUnconfigured->triggeredHooks === [], 'webhook route does not trigger hook when secret is unconfigured');
+
+// Test webhook route catches misconfigured gateway exception with uniform 401 and zero leakage
+$kirbyBadConfig = new Kirby(
+    [
+        'paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route',
+        'paymos.kirby-paymos.baseUrl' => 'http://internal-secret-host.local:9000',
+        'paymos.kirby-paymos.defaultCurrency' => 'BAD_SECRET_CURRENCY',
+    ],
+    new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => $freshSig])
+);
+$badConfigResp = $route['action']->call($mockRoute);
+assertProblemArray(
+    $badConfigResp,
+    401,
+    'Unauthorized',
+    'invalid_signature',
+    'Invalid Paymos webhook signature.',
+    'webhook route catches gateway config exception and returns uniform RFC 9457 401 with zero leakage',
+    ['internal-secret-host', 'BAD_SECRET_CURRENCY', 'https:// scheme', 'baseUrl', 'whsec_kirby_route', 'configured']
+);
+assertTrue(
+    $badConfigResp === $badResp,
+    'misconfigured gateway response is identical to invalid signature response (no config-state oracle)'
+);
+assertTrue($kirbyBadConfig->triggeredHooks === [], 'webhook route does not trigger hook when gateway config is invalid');
+
+// Test webhook route rejects invalid JSON payload with RFC 9457 400 ProblemDetails
+$malformedBody = '{"broken":';
+$malformedSig = $gateway->signWebhook($malformedBody, $nowTs, 'whsec_kirby_route');
+$kirbyInvalidJson = new Kirby(
+    ['paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route'],
+    new KirbyMockRequest($malformedBody, ['X-Webhook-Signature' => $malformedSig])
+);
+$invalidJsonResp = $route['action']->call($mockRoute);
+assertProblemArray(
+    $invalidJsonResp,
+    400,
+    'Bad Request',
+    'invalid_payload',
+    'Invalid Paymos webhook JSON payload.',
+    'webhook route returns RFC 9457 400 ProblemDetails for malformed JSON payload'
+);
+assertTrue($kirbyInvalidJson->triggeredHooks === [], 'webhook route does not trigger hook on malformed JSON payload');
+
+// Test webhook route rejects non-object JSON list payload with RFC 9457 400 ProblemDetails
+$listBody = '[1,2,3]';
+$listSig = $gateway->signWebhook($listBody, $nowTs, 'whsec_kirby_route');
+$kirbyListJson = new Kirby(
+    ['paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route'],
+    new KirbyMockRequest($listBody, ['X-Webhook-Signature' => $listSig])
+);
+$listJsonResp = $route['action']->call($mockRoute);
+assertProblemArray(
+    $listJsonResp,
+    400,
+    'Bad Request',
+    'invalid_payload',
+    'Invalid Paymos webhook JSON payload.',
+    'webhook route returns RFC 9457 400 ProblemDetails for non-object JSON list payload'
+);
+assertTrue($kirbyListJson->triggeredHooks === [], 'webhook route does not trigger hook on JSON list payload');
+
+// Test webhook route catches hook exception without leaking exception message
+$kirbyHookCrash = new Kirby(
+    ['paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route'],
+    new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => $freshSig]),
+    static function (): void {
+        throw new RuntimeException('SQLSTATE[28000]: password=super_secret_db_pw sk_live_leak123');
+    }
+);
+$hookCrashResp = $route['action']->call($mockRoute);
+assertProblemArray(
+    $hookCrashResp,
+    500,
+    'Internal Server Error',
+    'webhook_processing_failed',
+    'Unable to process Paymos webhook event.',
+    'webhook route catches hook exception and returns static RFC 9457 500 with zero exception-message leak',
+    ['SQLSTATE', 'super_secret_db_pw', 'sk_live_leak123', 'password']
+);
+
+// 10. Kirby\Http\Response object mode verification (real Kirby 4 & 5 Response path)
+require_once __DIR__ . '/KirbyHttpResponseStub.php';
+
+$kirbyRespOk = new Kirby(
+    [
+        'paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route',
+        'paymos.kirby-paymos.baseUrl' => 'https://api.paymos.io',
+    ],
+    new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => $freshSig])
+);
+$okObjResp = $route['action']->call($mockRoute);
+assertTrue(
+    $okObjResp instanceof \Kirby\Http\Response
+    && $okObjResp->code() === 200
+    && $okObjResp->type() === 'application/json'
+    && ($okObjResp->headers()['Content-Type'] ?? '') === 'application/json; charset=utf-8'
+    && ($okObjResp->headers()['X-Content-Type-Options'] ?? '') === 'nosniff'
+    && ($okObjResp->headers()['Cache-Control'] ?? '') === 'no-store'
+    && (json_decode($okObjResp->body(), true)['received'] ?? false) === true,
+    'Kirby\\Http\\Response mode returns HTTP 200 JSON with security headers'
+);
+
+$kirbyRespBadSig = new Kirby(
+    ['paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route'],
+    new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => 't=' . $nowTs . ',v1=' . str_repeat('a', 64)])
+);
+$badSigObjResp = $route['action']->call($mockRoute);
+assertProblemKirbyResponse(
+    $badSigObjResp,
+    401,
+    'Unauthorized',
+    'invalid_signature',
+    'Invalid Paymos webhook signature.',
+    'Kirby\\Http\\Response mode returns RFC 9457 401 ProblemDetails for invalid signature',
+    ['whsec_kirby_route']
+);
+
+$kirbyRespUnconfigured = new Kirby(
+    [],
+    new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => $freshSig])
+);
+$unconfiguredObjResp = $route['action']->call($mockRoute);
+assertProblemKirbyResponse(
+    $unconfiguredObjResp,
+    401,
+    'Unauthorized',
+    'invalid_signature',
+    'Invalid Paymos webhook signature.',
+    'Kirby\\Http\\Response mode fails closed with uniform RFC 9457 401 ProblemDetails when secret is unconfigured',
+    ['webhookSecret', 'whsec_', 'configured']
+);
+assertTrue(
+    $unconfiguredObjResp instanceof \Kirby\Http\Response
+    && $badSigObjResp instanceof \Kirby\Http\Response
+    && $unconfiguredObjResp->code() === $badSigObjResp->code()
+    && $unconfiguredObjResp->headers() === $badSigObjResp->headers()
+    && $unconfiguredObjResp->body() === $badSigObjResp->body(),
+    'Kirby\\Http\\Response mode unconfigured secret response matches invalid signature byte-for-byte'
+);
+
+$kirbyRespBadConfig = new Kirby(
+    [
+        'paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route',
+        'paymos.kirby-paymos.baseUrl' => 'http://internal-secret-host.local:9000',
+    ],
+    new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => $freshSig])
+);
+$badConfigObjResp = $route['action']->call($mockRoute);
+assertProblemKirbyResponse(
+    $badConfigObjResp,
+    401,
+    'Unauthorized',
+    'invalid_signature',
+    'Invalid Paymos webhook signature.',
+    'Kirby\\Http\\Response mode catches config exception with uniform 401 and zero leakage',
+    ['internal-secret-host', 'https:// scheme', 'baseUrl', 'configured']
+);
+assertTrue(
+    $badConfigObjResp instanceof \Kirby\Http\Response
+    && $badSigObjResp instanceof \Kirby\Http\Response
+    && $badConfigObjResp->code() === $badSigObjResp->code()
+    && $badConfigObjResp->headers() === $badSigObjResp->headers()
+    && $badConfigObjResp->body() === $badSigObjResp->body(),
+    'Kirby\\Http\\Response mode misconfigured gateway response matches invalid signature byte-for-byte'
+);
+
+$kirbyRespBadPayload = new Kirby(
+    ['paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route'],
+    new KirbyMockRequest($malformedBody, ['X-Webhook-Signature' => $malformedSig])
+);
+$badPayloadObjResp = $route['action']->call($mockRoute);
+assertProblemKirbyResponse(
+    $badPayloadObjResp,
+    400,
+    'Bad Request',
+    'invalid_payload',
+    'Invalid Paymos webhook JSON payload.',
+    'Kirby\\Http\\Response mode returns RFC 9457 400 ProblemDetails for invalid JSON payload'
+);
+
+$kirbyRespHookCrash = new Kirby(
+    ['paymos.kirby-paymos.webhookSecret' => 'whsec_kirby_route'],
+    new KirbyMockRequest($vecBody, ['X-Webhook-Signature' => $freshSig]),
+    static function (): void {
+        throw new RuntimeException('SQLSTATE[28000]: password=super_secret_db_pw sk_live_leak123');
+    }
+);
+$hookCrashObjResp = $route['action']->call($mockRoute);
+assertProblemKirbyResponse(
+    $hookCrashObjResp,
+    500,
+    'Internal Server Error',
+    'webhook_processing_failed',
+    'Unable to process Paymos webhook event.',
+    'Kirby\\Http\\Response mode catches hook exception with zero leakage',
+    ['SQLSTATE', 'super_secret_db_pw', 'sk_live_leak123', 'password']
+);
 
 // Test siteMethods / pageMethods paymosGateway helper binding
 $mockHolder = new class($kirbyOk) {

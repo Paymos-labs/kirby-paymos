@@ -24,6 +24,7 @@ jobs:
           php -l index.php
           php -l src/PaymosGateway.php
           php -l snippets/paymos-button.php
+          php -l tests/KirbyHttpResponseStub.php
           php -l tests/PaymosGatewayTest.php
       - name: Run conformance and unit tests
         run: php tests/PaymosGatewayTest.php

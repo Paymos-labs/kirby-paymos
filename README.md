@@ -98,7 +98,7 @@ $refund = $paymos->createRefund($invoice['invoice_id'], 'full', 'refund-kirby-or
 ]) ?>
 ```
 
-The snippet validates that the checkout URL uses `https://` or `http://`, escapes HTML attributes via `htmlspecialchars()` and button text via Kirby's `esc()` (with `htmlspecialchars()` fallback), and automatically sets `rel="noopener noreferrer"` when `target` is `_blank`.
+The snippet validates that the checkout URL uses `https://`, escapes HTML attributes via `htmlspecialchars()` and button text via Kirby's `esc()` (with `htmlspecialchars()` fallback), and automatically sets `rel="noopener noreferrer"` when `target` is `_blank`.
 
 ### Handle verified webhooks
 
@@ -128,7 +128,23 @@ return [
 ];
 ```
 
-Requests with a missing/invalid `X-Webhook-Signature` or a timestamp outside the 300-second replay window are rejected with HTTP `401` before the hook runs.
+Requests with a missing/invalid `X-Webhook-Signature` or a timestamp outside the 300-second replay window are rejected before the hook runs. All webhook error responses use RFC 9457 Problem Details (`Content-Type: application/problem+json; charset=utf-8`) with `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and static safe error messages:
+
+```json
+{
+  "type": "https://paymos.io/docs/errors/codes#invalid_signature",
+  "title": "Unauthorized",
+  "status": 401,
+  "detail": "Invalid Paymos webhook signature.",
+  "code": "invalid_signature"
+}
+```
+
+Error codes returned by `POST /paymos/webhook`:
+
+- `401` (`invalid_signature`) — missing, malformed, expired, or invalid `X-Webhook-Signature` (also returned fail-closed when the webhook secret or gateway configuration is missing/invalid, preventing configuration or secret-presence disclosure).
+- `400` (`invalid_payload`) — verified request body is not a valid JSON object.
+- `500` (`webhook_processing_failed`) — an unexpected failure occurred while executing `paymos.webhook:received`.
 
 ## Testing
 

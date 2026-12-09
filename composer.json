@@ -2,7 +2,7 @@
   "name": "paymos/kirby-paymos",
   "description": "Official Paymos custodial crypto payment gateway plugin for Kirby CMS — accept 4 stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT across 13 mainnet networks.",
   "type": "kirby-plugin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
   "homepage": "https://paymos.io",
   "keywords": [
