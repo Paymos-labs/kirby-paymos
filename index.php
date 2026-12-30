@@ -180,6 +180,20 @@ Kirby::plugin('paymos/kirby-paymos', [
                 }
 
                 try {
+                    $gateway->assertWebhookEnvironment($event);
+                } catch (\RuntimeException) {
+                    if (\PHP_SAPI !== 'cli') {
+                        error_log('Paymos Kirby webhook rejected: environment mismatch.');
+                    }
+
+                    return $problemResponse(
+                        403,
+                        'environment_mismatch',
+                        'Paymos webhook environment does not match configured credentials.'
+                    );
+                }
+
+                try {
                     $kirby->trigger('paymos.webhook:received', [
                         'payload' => $event,
                         'rawBody' => $rawBody,

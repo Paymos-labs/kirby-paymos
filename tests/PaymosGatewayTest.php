@@ -212,6 +212,13 @@ assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', '
 assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://localhost'), InvalidArgumentException::class, 'rejects localhost baseUrl');
 assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://127.0.0.1'), InvalidArgumentException::class, 'rejects loopback IP baseUrl');
 assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://169.254.169.254'), InvalidArgumentException::class, 'rejects link-local metadata IP baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://api.paymos.io/proxy'), InvalidArgumentException::class, 'rejects non-root path baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://api.paymos.io///'), InvalidArgumentException::class, 'rejects redundant trailing slashes baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://api.paymos.io%2f'), InvalidArgumentException::class, 'rejects percent-encoded authority baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://user:pass@api.paymos.io'), InvalidArgumentException::class, 'rejects userinfo baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://api.paymos.io?a=1'), InvalidArgumentException::class, 'rejects query baseUrl');
+assertThrows(fn () => new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://api.paymos.io#frag'), InvalidArgumentException::class, 'rejects fragment baseUrl');
+assertTrue((new PaymosGateway('pk_test_a', 'sk_test_b', 'prj_1', '', 'https://api.paymos.io/'))->getBaseUrl() === 'https://api.paymos.io', 'accepts single trailing slash root baseUrl');
 
 // 6. API calls with injectable transport & deterministic clock
 $captured = [];
@@ -290,6 +297,33 @@ assertTrue(strlen((string) ($captured['json']['products'][1]['description'] ?? '
 assertTrue(($captured['json']['products'][1]['unit_amount'] ?? '') === '0', 'createInvoice allows 0.00 free product unit_amount');
 assertTrue($invoice['invoice_id'] === 'inv_kirby_001', 'createInvoice returns invoice_id');
 assertTrue($invoice['payment_url'] === 'https://pay.paymos.io/i/inv_kirby_001', 'createInvoice returns payment_url');
+
+// Fiat invoices must omit network even when a valid network is passed
+$gateway->createInvoice([
+    'amount' => '25.00',
+    'currency' => 'USD',
+    'external_order_id' => 'kirby-order-fiat',
+    'network' => 'TRC20',
+]);
+assertTrue(!array_key_exists('network', $captured['json']), 'createInvoice omits network on fiat USD invoice');
+
+$gateway->createInvoice([
+    'amount' => '30.00',
+    'currency' => 'EUR',
+    'external_order_id' => 'kirby-order-eur',
+    'network' => 'ERC20',
+]);
+assertTrue(!array_key_exists('network', $captured['json']), 'createInvoice omits network on fiat EUR invoice');
+
+foreach (PaymosGateway::SUPPORTED_ASSETS as $cryptoAsset) {
+    $gateway->createInvoice([
+        'amount' => '10.00',
+        'currency' => $cryptoAsset,
+        'external_order_id' => 'kirby-order-' . strtolower($cryptoAsset),
+        'network' => 'ERC20',
+    ]);
+    assertTrue(($captured['json']['network'] ?? null) === 'ERC20', "createInvoice preserves network on supported crypto asset {$cryptoAsset}");
+}
 
 // Validation failures on createInvoice
 assertThrows(
@@ -414,13 +448,55 @@ assertTrue(!$gateway->verifyWebhook($vecBody, 't=1700000000,v1=not-hex', 300, 17
 assertTrue(!$gateway->verifyWebhook($vecBody, '', 300, 1700000000), 'rejects empty signature header');
 assertTrue(!$gateway->verifyWebhook($vecBody, $vecHdr, 300, 1700000000, 'whsec_wrong'), 'rejects wrong secret');
 
-$parsedEvent = $gateway->parseWebhookEvent($vecBody, $vecHdr, 300, 1700000000);
-assertTrue(($parsedEvent['event_id'] ?? '') === 'evt_123', 'parseWebhookEvent returns decoded event');
+$sandboxBody = '{"event_id":"evt_sandbox_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","is_test":true}}';
+$sandboxHdr = $gateway->signWebhook($sandboxBody, 1700000000);
+$parsedEvent = $gateway->parseWebhookEvent($sandboxBody, $sandboxHdr, 300, 1700000000);
+assertTrue(($parsedEvent['event_id'] ?? '') === 'evt_sandbox_1', 'parseWebhookEvent returns decoded event when data.is_test matches sandbox credentials');
 assertThrows(
-    fn () => $gateway->parseWebhookEvent($vecBody . '!', $vecHdr, 300, 1700000000),
+    fn () => $gateway->parseWebhookEvent($sandboxBody . '!', $sandboxHdr, 300, 1700000000),
     RuntimeException::class,
     'parseWebhookEvent throws on invalid signature'
 );
+
+// parseWebhookEvent enforces strict boolean data.is_test parity (code 403 environment_mismatch)
+$missingIsTestThrew403 = false;
+try {
+    $gateway->parseWebhookEvent($vecBody, $vecHdr, 300, 1700000000);
+} catch (RuntimeException $e) {
+    $missingIsTestThrew403 = $e->getCode() === 403 && str_contains($e->getMessage(), 'environment_mismatch');
+}
+assertTrue($missingIsTestThrew403, 'parseWebhookEvent rejects missing data.is_test with code 403 environment_mismatch');
+
+$liveGw = new PaymosGateway('pk_live_kirby', 'sk_live_kirby', 'prj_kirby_live', 'whsec_live_kirby');
+$liveOkBody = '{"event_id":"evt_live_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_live","is_test":false}}';
+$liveOkSig = $liveGw->signWebhook($liveOkBody, 1700000000);
+assertTrue(($liveGw->parseWebhookEvent($liveOkBody, $liveOkSig, 300, 1700000000)['event_id'] ?? '') === 'evt_live_1', 'parseWebhookEvent accepts live payload with data.is_test=false');
+
+foreach ([
+    'sandbox true on live' => '{"event_id":"evt_m1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}',
+    'string false on live' => '{"event_id":"evt_m2","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":"false"}}',
+    'int 0 on live' => '{"event_id":"evt_m3","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":0}}',
+    'null is_test on live' => '{"event_id":"evt_m4","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":null}}',
+] as $caseLabel => $badEnvBody) {
+    $badEnvSig = $liveGw->signWebhook($badEnvBody, 1700000000);
+    $threw403 = false;
+    try {
+        $liveGw->parseWebhookEvent($badEnvBody, $badEnvSig, 300, 1700000000);
+    } catch (RuntimeException $e) {
+        $threw403 = $e->getCode() === 403 && str_contains($e->getMessage(), 'environment_mismatch');
+    }
+    assertTrue($threw403, "parseWebhookEvent rejects {$caseLabel} with code 403 environment_mismatch");
+}
+
+$conflictGw = new PaymosGateway('pk_live_kirby', 'sk_live_kirby', 'prj_kirby_live', 'whsec_test_conflict');
+$conflictSig = $conflictGw->signWebhook($liveOkBody, 1700000000);
+$conflictThrew403 = false;
+try {
+    $conflictGw->parseWebhookEvent($liveOkBody, $conflictSig, 300, 1700000000);
+} catch (RuntimeException $e) {
+    $conflictThrew403 = $e->getCode() === 403 && str_contains($e->getMessage(), 'environment_mismatch');
+}
+assertTrue($conflictThrew403, 'parseWebhookEvent rejects conflicting pk_live_* + whsec_test_* with code 403');
 
 // 8. Snippet rendering and XSS escaping check
 $renderSnippet = static function (array $vars): string {
@@ -881,6 +957,58 @@ assertProblemKirbyResponse(
     'Kirby\\Http\\Response mode catches hook exception with zero leakage',
     ['SQLSTATE', 'super_secret_db_pw', 'sk_live_leak123', 'password']
 );
+
+// 11. Webhook route environment parity (R10-A4-07): HTTP 403 environment_mismatch before hook dispatch
+$liveRouteBody = '{"event_id":"evt_live_route","event_type":"invoice.paid","version":1,"occurred_at":' . $nowTs . ',"data":{"invoice_id":"inv_live","is_test":false}}';
+$sandboxRouteBody = '{"event_id":"evt_sbx_route","event_type":"invoice.paid","version":1,"occurred_at":' . $nowTs . ',"data":{"invoice_id":"inv_sbx","is_test":true}}';
+$nonBoolRouteBody = '{"event_id":"evt_str_route","event_type":"invoice.paid","version":1,"occurred_at":' . $nowTs . ',"data":{"invoice_id":"inv_str","is_test":"false"}}';
+
+$liveRouteSig = $gateway->signWebhook($liveRouteBody, $nowTs, 'whsec_live_route_key');
+$sandboxOnLiveSig = $gateway->signWebhook($sandboxRouteBody, $nowTs, 'whsec_live_route_key');
+$missingIsTestOnLiveSig = $gateway->signWebhook($vecBody, $nowTs, 'whsec_live_route_key');
+$nonBoolOnLiveSig = $gateway->signWebhook($nonBoolRouteBody, $nowTs, 'whsec_live_route_key');
+
+$kirbyLiveOk = new Kirby(
+    [
+        'paymos.kirby-paymos.apiKey' => 'pk_live_kirby_route',
+        'paymos.kirby-paymos.webhookSecret' => 'whsec_live_route_key',
+    ],
+    new KirbyMockRequest($liveRouteBody, ['X-Webhook-Signature' => $liveRouteSig])
+);
+$liveOkResp = $route['action']->call($mockRoute);
+assertTrue(
+    $liveOkResp instanceof \Kirby\Http\Response
+    && $liveOkResp->code() === 200
+    && count($kirbyLiveOk->triggeredHooks) === 1,
+    'webhook route accepts matching Live apiKey + whsec_live_* + data.is_test=false'
+);
+
+foreach ([
+    'sandbox webhook against live apiKey' => [$sandboxRouteBody, $sandboxOnLiveSig, 'pk_live_kirby_route', 'whsec_live_route_key'],
+    'missing data.is_test against live apiKey' => [$vecBody, $missingIsTestOnLiveSig, 'pk_live_kirby_route', 'whsec_live_route_key'],
+    'non-boolean data.is_test against live apiKey' => [$nonBoolRouteBody, $nonBoolOnLiveSig, 'pk_live_kirby_route', 'whsec_live_route_key'],
+    'conflicting pk_live_* and whsec_test_*' => [$liveRouteBody, $gateway->signWebhook($liveRouteBody, $nowTs, 'whsec_test_conflict'), 'pk_live_kirby_route', 'whsec_test_conflict'],
+    'whsec_live_* without apiKey rejecting sandbox payload' => [$sandboxRouteBody, $sandboxOnLiveSig, '', 'whsec_live_route_key'],
+] as $caseName => [$caseBody, $caseSig, $caseApiKey, $caseSecret]) {
+    $kirbyMismatch = new Kirby(
+        [
+            'paymos.kirby-paymos.apiKey' => $caseApiKey,
+            'paymos.kirby-paymos.webhookSecret' => $caseSecret,
+        ],
+        new KirbyMockRequest($caseBody, ['X-Webhook-Signature' => $caseSig])
+    );
+    $mismatchResp = $route['action']->call($mockRoute);
+    assertProblemKirbyResponse(
+        $mismatchResp,
+        403,
+        'Forbidden',
+        'environment_mismatch',
+        'Paymos webhook environment does not match configured credentials.',
+        "webhook route returns HTTP 403 environment_mismatch for {$caseName}",
+        ['whsec_live_route_key', 'whsec_test_conflict', 'pk_live_kirby_route']
+    );
+    assertTrue($kirbyMismatch->triggeredHooks === [], "webhook route does not trigger hooks on {$caseName}");
+}
 
 // Test siteMethods / pageMethods paymosGateway helper binding
 $mockHolder = new class($kirbyOk) {
